@@ -266,7 +266,8 @@
     radar from <a href="https://www.rainviewer.com" target="_blank" rel="noopener">RainViewer</a> ·
     lightning from <a href="https://nowcoast.noaa.gov" target="_blank" rel="noopener">NOAA nowCOAST</a> (US) ·
     alerts from <a href="https://www.weather.gov" target="_blank" rel="noopener">NWS</a> ·
-    velocity &amp; storm cells from <a href="https://mesonet.agron.iastate.edu" target="_blank" rel="noopener">Iowa Environmental Mesonet</a>.<br>
+    velocity from <a href="https://opengeo.ncep.noaa.gov" target="_blank" rel="noopener">NOAA</a> ·
+    storm cells from <a href="https://mesonet.agron.iastate.edu" target="_blank" rel="noopener">Iowa Environmental Mesonet</a>.<br>
     AI storm watch is a second opinion only. Always follow official NWS warnings and your phone's emergency alerts.
   </footer>
 </div>
@@ -622,32 +623,50 @@ function renderAlerts(){
 }
 
 // ---- Velocity layer (nearest radar, storm-relative velocity) ----
+// Tiles come from NOAA's own radar server (opengeo.ncep.noaa.gov), so velocity still
+// works when Iowa State's mesonet is down. Radar sites come from api.weather.gov.
 const IEM = 'https://mesonet.agron.iastate.edu';
+const NOAA_WMS = 'https://opengeo.ncep.noaa.gov/geoserver';
 let velLayer = null, velRadar = null, radarSites = null;
 
+async function loadRadarSites(){
+  if (radarSites) return radarSites;
+  try {
+    const j = await (await fetch('https://api.weather.gov/radar/stations?stationType=WSR-88D')).json();
+    radarSites = j.features.map(f => ({ id: f.properties.id, lon: f.geometry.coordinates[0], lat: f.geometry.coordinates[1] }));
+  } catch(e){ return null; }
+  return radarSites;
+}
+
 async function nearestRadar(lat, lon){
-  if (!radarSites){
-    try { radarSites = (await (await fetch(IEM + '/geojson/network/NEXRAD.geojson')).json()).features; }
-    catch(e){ return null; }
-  }
+  const sites = await loadRadarSites();
+  if (!sites) return null;
   let best = null, bd = 1e9;
-  radarSites.forEach(f => {
-    const [x, y] = f.geometry.coordinates, d = miles(lat, lon, y, x);
-    if (d < bd){ bd = d; best = f.id; }
-  });
+  sites.forEach(s => { const d = miles(lat, lon, s.lat, s.lon); if (d < bd){ bd = d; best = s.id; } });
   return bd < 250 ? best : null;
 }
 
-// radar = a site id (e.g. "MOB"), or null to use the one nearest your location
+// IEM storm cells use 3-letter ids ("MOB"); NOAA wants the 4-letter id ("KMOB")
+async function fullRadarId(id){
+  if (id.length === 4) return id.toUpperCase();
+  const sites = await loadRadarSites();
+  const hit = sites && sites.find(s => s.id.slice(1) === id.toUpperCase());
+  return hit ? hit.id : 'K' + id.toUpperCase();
+}
+
+// radar = a site id (e.g. "MOB" or "KMOB"), or null to use the one nearest your location
 async function setVelocityRadar(radar){
   if (!map || !current) return;
-  radar = radar || await nearestRadar(current.lat, current.lon);
+  radar = radar ? await fullRadarId(radar) : await nearestRadar(current.lat, current.lon);
   if (!radar) return;
-  const url = `${IEM}/cache/tile.py/1.0.0/ridge::${radar}-N0S-0/{z}/{x}/{y}.png?t=${Math.floor(Date.now() / 120000)}`;
-  if (velLayer && velRadar === radar) velLayer.setUrl(url);
+  const site = radar.toLowerCase(), t = Math.floor(Date.now() / 120000);
+  if (velLayer && velRadar === radar) velLayer.setParams({ t });
   else {
     if (velLayer) map.removeLayer(velLayer);
-    velLayer = L.tileLayer(url, { opacity: 0.8, zIndex: 15, maxNativeZoom: 10, maxZoom: 18, attribution: 'Velocity: IEM/NWS' });
+    velLayer = L.tileLayer.wms(`${NOAA_WMS}/${site}/ows`, {
+      layers: `${site}_sr_bvel`, format: 'image/png', transparent: true, t,
+      opacity: 0.8, zIndex: 15, attribution: 'Velocity: NOAA/NWS'
+    });
     if ($('tVel').checked) velLayer.addTo(map);
   }
   velRadar = radar;
