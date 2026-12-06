@@ -5,7 +5,7 @@ Pulls three things and prints a short report:
   2. NEXRAD storm cells near the point, with the radar's own rotation
      detections (TVS = tornado vortex signature, MESO = mesocyclone rank 1-25),
      storm motion, and how close each cell will pass and when
-  3. A storm-relative velocity + reflectivity image cropped around the most
+  3. A storm-relative velocity + reflectivity image (from NOAA) around the most
      concerning cell (or home), so a human/Claude can look for a
      velocity couplet (bright green next to bright red) and a hook echo
 
@@ -89,36 +89,48 @@ def rotation(p):
     return tvs if tvs != "NONE" else None, rank
 
 
+def nexrad_sites():
+    """WSR-88D sites as (id like "KMOB", lat, lon), from the NWS (not Iowa State)."""
+    j = get("https://api.weather.gov/radar/stations?stationType=WSR-88D")
+    return [(f["properties"]["id"], f["geometry"]["coordinates"][1], f["geometry"]["coordinates"][0])
+            for f in j["features"]]
+
+
+def full_radar_id(radar, sites):
+    # Iowa State storm cells use 3-letter ids ("MOB"); NOAA wants 4 letters ("KMOB")
+    radar = radar.upper()
+    if len(radar) == 4:
+        return radar
+    return next((s[0] for s in sites if s[0][1:] == radar), "K" + radar)
+
+
 def save_velocity_image(radar, clat, clon, home, cells, out_dir, radius_mi=45):
+    """Velocity + reflectivity from NOAA's own radar server (opengeo.ncep.noaa.gov WMS)."""
     try:
         from PIL import Image, ImageDraw
     except ImportError:
         return None, "pip install pillow to get the velocity image"
+    import io, urllib.parse
     os.makedirs(out_dir, exist_ok=True)
-    panels, valid = [], ""
-    for prod in ("N0S", "N0B"):
-        base = f"{IEM}/data/gis/images/4326/ridge/{radar}/{prod}_0"
-        img = Image.open(__import__("io").BytesIO(get(base + ".png", binary=True))).convert("RGBA")
-        wld = [float(v) for v in get(base + ".wld", binary=True).decode().split()]
-        try:
-            valid = get(base + ".json")["meta"]["valid"]
-        except Exception:
-            pass
-        dx, dy, x0, y0 = wld[0], wld[3], wld[4], wld[5]
-        rlat = radius_mi / 69.0
-        rlon = radius_mi / (69.0 * math.cos(math.radians(clat)))
-        box = (int((clon - rlon - x0) / dx), int((clat + rlat - y0) / dy),
-               int((clon + rlon - x0) / dx), int((clat - rlat - y0) / dy))
-        crop = img.crop(box)
-        bg = Image.new("RGBA", crop.size, (20, 20, 28, 255))
-        bg.alpha_composite(crop)
-        size = 640  # both products have different pixel sizes; draw them the same size
-        sx, sy = size / bg.width, size / bg.height
-        bg = bg.resize((size, size), Image.NEAREST)
+    site = radar.lower()
+    size = 640
+    rlat = radius_mi / 69.0
+    rlon = radius_mi / (69.0 * math.cos(math.radians(clat)))
+    w, s_, e, n = clon - rlon, clat - rlat, clon + rlon, clat + rlat
+    panels = []
+    for layer, title in ((f"{site}_sr_bvel", "STORM-REL VELOCITY"), (f"{site}_sr_bref", "REFLECTIVITY")):
+        q = urllib.parse.urlencode({
+            "service": "WMS", "version": "1.1.1", "request": "GetMap", "layers": layer,
+            "styles": "", "format": "image/png", "transparent": "true", "srs": "EPSG:4326",
+            "bbox": f"{w},{s_},{e},{n}", "width": size, "height": size, "t": int(time.time() // 120)})
+        data = get(f"https://opengeo.ncep.noaa.gov/geoserver/{site}/ows?{q}", binary=True)
+        img = Image.open(io.BytesIO(data)).convert("RGBA")   # an error comes back as XML and fails here
+        bg = Image.new("RGBA", img.size, (20, 20, 28, 255))
+        bg.alpha_composite(img)
         d = ImageDraw.Draw(bg)
 
         def px(lat, lon):
-            return ((lon - x0) / dx - box[0]) * sx, ((lat - y0) / dy - box[1]) * sy
+            return (lon - w) / (e - w) * size, (n - lat) / (n - s_) * size
 
         hx, hy = px(*home)
         d.ellipse([hx - 7, hy - 7, hx + 7, hy + 7], outline="white", width=3)
@@ -128,16 +140,14 @@ def save_velocity_image(radar, clat, clon, home, cells, out_dir, radius_mi=45):
             col = "magenta" if c["tvs"] else ("yellow" if c["meso"] else "cyan")
             d.rectangle([cx - 5, cy - 5, cx + 5, cy + 5], outline=col, width=2)
             d.text((cx + 8, cy + 4), c["id"], fill=col)
-        d.text((6, 4), f"{radar} {'STORM-REL VELOCITY' if prod == 'N0S' else 'REFLECTIVITY'}",
-               fill="white")
+        d.text((6, 4), f"{radar} {title}", fill="white")
         panels.append(bg)
-    sheet = Image.new("RGBA", (sum(p.width for p in panels) + 8, max(p.height for p in panels)),
-                      (0, 0, 0, 255))
+    sheet = Image.new("RGBA", (size * 2 + 8, size), (0, 0, 0, 255))
     sheet.paste(panels[0], (0, 0))
-    sheet.paste(panels[1], (panels[0].width + 8, 0))
+    sheet.paste(panels[1], (size + 8, 0))
     path = os.path.join(out_dir, "velocity_latest.png")
     sheet.convert("RGB").save(path)
-    return path, valid
+    return path, datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
 
 
 def main():
@@ -188,7 +198,12 @@ def main():
         level = max(level, 2); reasons.append(f"{len(near_tw)} Tornado Warning(s) within 60 mi")
 
     # 2. Radar storm cells
-    attr = get(f"{IEM}/geojson/nexrad_attr.geojson")["features"]
+    try:
+        attr = get(f"{IEM}/geojson/nexrad_attr.geojson")["features"]
+    except Exception as e:
+        attr = []
+        print(f"\nStorm cells UNAVAILABLE (Iowa State mesonet not answering: {type(e).__name__}). "
+              "Rotation detections are missing - look at the velocity image and NWS warnings.")
     seen, cells = {}, []
     for f in attr:
         c = f["geometry"]["coordinates"]
@@ -244,12 +259,11 @@ def main():
 
     # 3. Velocity image around the worst cell (or home)
     focus = rot[0] if rot and rot[0]["dist"] <= 80 else None
-    nexrad = get(f"{IEM}/geojson/network/NEXRAD.geojson")["features"]
     clat, clon = (focus["lat"], focus["lon"]) if focus else (lat, lon)
-    radar = (focus["radar"] if focus else
-             min(nexrad, key=lambda f: miles(clat, clon, f["geometry"]["coordinates"][1],
-                                             f["geometry"]["coordinates"][0]))["id"])
     try:
+        sites = nexrad_sites()
+        radar = (full_radar_id(focus["radar"], sites) if focus else
+                 min(sites, key=lambda r: miles(clat, clon, r[1], r[2]))[0])
         path, valid = save_velocity_image(radar, clat, clon, (lat, lon),
                                           [c for c in cells if miles(clat, clon, c["lat"], c["lon"]) < 50],
                                           a.out)
