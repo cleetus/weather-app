@@ -239,11 +239,15 @@
         <label><input type="checkbox" id="tRadar" checked> Radar</label>
         <label><input type="checkbox" id="tLtg" checked> ⚡ Lightning</label>
         <label title="Storm-relative velocity from the nearest radar"><input type="checkbox" id="tVel"> 🌀 Velocity</label>
+        <label title="NWS warning boxes: red = tornado, orange = severe thunderstorm, green = flash flood"><input type="checkbox" id="tWarn" checked> ⚠️ Warnings</label>
         <button class="btn" id="playBtn" title="Play / pause radar loop">⏸</button>
         <div class="spacer"></div>
         <span id="radarTime"></span>
       </div>
       <div id="map"></div>
+      <div class="vel-legend" id="warnLegend">
+        Warnings: <b style="color:#ff2a2a">tornado</b> · <b style="color:#ffa500">severe thunderstorm</b> · <b style="color:#2ecc40">flash flood</b>. Tap a box for details.
+      </div>
       <div class="vel-legend hidden" id="velLegend">
         Velocity (<span id="velRadar">—</span> radar): green = wind toward the radar, red = away.
         A tight bright-green/bright-red pair side by side = rotation.
@@ -524,6 +528,8 @@ function initMap(lat, lon){
     });
     if ($('tLtg').checked) ltgLayer.addTo(map);
     loadRadar();
+    loadWarnings();
+    setInterval(loadWarnings, 2 * 60 * 1000);                                // warning boxes every 2 min
     setInterval(loadRadar, 10 * 60 * 1000);                                  // new radar frames every 10 min
     setInterval(() => ltgLayer.setParams({ _t: Date.now() }), 5 * 60 * 1000); // refresh lightning every 5 min
   } else {
@@ -676,6 +682,47 @@ $('tVel').onchange = e => {
   $('velLegend').classList.toggle('hidden', !e.target.checked);
   if (!map || !velLayer) return;
   e.target.checked ? velLayer.addTo(map) : map.removeLayer(velLayer);
+};
+
+// ---- NWS warning polygons (tornado, severe thunderstorm, flash flood) ----
+const WARN_STYLE = {
+  'Tornado Warning':             { color: '#ff2a2a', rank: 3 },
+  'Severe Thunderstorm Warning': { color: '#ffa500', rank: 2 },
+  'Flash Flood Warning':         { color: '#2ecc40', rank: 1 }
+};
+let warnLayer = null;
+const esc = t => String(t == null ? '' : t).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+async function loadWarnings(){
+  if (!map) return;
+  try {
+    const url = 'https://api.weather.gov/alerts/active?event=' + encodeURIComponent(Object.keys(WARN_STYLE).join(','));
+    const feats = ((await (await fetch(url)).json()).features || [])
+      .filter(f => f.geometry && WARN_STYLE[f.properties.event])
+      .sort((a, b) => WARN_STYLE[a.properties.event].rank - WARN_STYLE[b.properties.event].rank); // tornado drawn on top
+    const layer = L.geoJSON({ type: 'FeatureCollection', features: feats }, {
+      style: f => {
+        const p = f.properties, st = WARN_STYLE[p.event];
+        const bad = /CONSIDERABLE|CATASTROPHIC|EMERGENCY/i.test(JSON.stringify(p.parameters || {}));
+        return { color: st.color, weight: bad ? 4 : 2.5, fillColor: st.color, fillOpacity: 0.12, dashArray: null };
+      },
+      onEachFeature: (f, l) => {
+        const p = f.properties;
+        const until = new Date(p.expires || p.ends).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+        const tags = [...((p.parameters || {}).tornadoDetection || []), ...((p.parameters || {}).maxHailSize || []).map(h => h + '" hail'),
+                      ...((p.parameters || {}).maxWindGust || []).map(w => w + ' wind')].map(esc).join(' · ');
+        l.bindPopup(`<b>${esc(p.event)}</b> until ${esc(until)}<br>${tags ? tags + '<br>' : ''}<small>${esc(p.areaDesc)}</small>`);
+      }
+    });
+    if (warnLayer) map.removeLayer(warnLayer);
+    warnLayer = layer;
+    if ($('tWarn').checked) warnLayer.addTo(map);
+  } catch(e){ /* keep the last boxes if the NWS doesn't answer */ }
+}
+$('tWarn').onchange = e => {
+  $('warnLegend').classList.toggle('hidden', !e.target.checked);
+  if (!map || !warnLayer) return;
+  e.target.checked ? warnLayer.addTo(map) : map.removeLayer(warnLayer);
 };
 
 // ---- AI storm watch ----
