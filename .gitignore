@@ -13,3 +13,7 @@ __pycache__/
 tools/out/
 # your home location for tornado_check.py (kept off GitHub)
 tools/home.json
+
+# Firebase
+.firebase/
+dist/

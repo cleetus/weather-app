@@ -1,0 +1,14 @@
+{
+  "hosting": {
+    "site": "lakeside-weather",
+    "public": "dist",
+    "predeploy": ["node -e \"const f=require('fs');f.rmSync('dist',{recursive:true,force:true});f.mkdirSync('dist');f.copyFileSync('index.html','dist/index.html')\""],
+    "headers": [
+      { "source": "**", "headers": [
+        { "key": "X-Content-Type-Options", "value": "nosniff" },
+        { "key": "Referrer-Policy", "value": "strict-origin-when-cross-origin" },
+        { "key": "Cache-Control", "value": "no-cache" }
+      ] }
+    ]
+  }
+}
