@@ -3,7 +3,7 @@
     "site": "lakeside-weather",
     "public": "dist",
     "predeploy": [
-      "node -e \"const f=require('fs');f.rmSync('dist',{recursive:true,force:true});f.mkdirSync('dist');for(const x of ['index.html','favicon.svg','og.png'])f.copyFileSync(x,'dist/'+x)\""
+      "node tools/build-dist.js"
     ],
     "headers": [
       {
